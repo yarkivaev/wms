@@ -1,0 +1,76 @@
+name: Build WMS npm package
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to publish to GitHub Releases (leave empty for a build only)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify release tag
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test "$RELEASE_TAG" = "v$version"
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Pack and checksum
+        working-directory: ${{ runner.temp }}
+        env:
+          PACKAGE_SOURCE: ${{ github.workspace }}
+        run: |
+          mkdir wms-package
+          cd wms-package
+          npm pack "$PACKAGE_SOURCE"
+          sha512sum -- *.tgz > SHA512SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wms-npm-package
+          path: ${{ runner.temp }}/wms-package/
+          if-no-files-found: error
+
+  publish-github-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wms-npm-package
+      - name: Attach the package to its GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          sha512sum --check SHA512SUMS
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -- *.tgz SHA512SUMS
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes -- *.tgz SHA512SUMS
+          fi
